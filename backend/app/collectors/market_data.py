@@ -23,6 +23,62 @@ class MarketDataBundle:
 
 
 _last_price_status: dict[str, object] = {}
+_tradingview_fallback_status: dict[str, object] = {}
+
+
+def set_tradingview_fallback_price(
+    price: float,
+    symbol: str = "XAUUSD",
+    source: str = "tradingview_webhook",
+    event_time_iso: str | None = None,
+) -> None:
+    safe_price = round(float(price), 5)
+    if safe_price <= 0:
+        return
+
+    now = datetime.now(timezone.utc)
+    _tradingview_fallback_status.update(
+        {
+            "symbol": symbol,
+            "price": safe_price,
+            "source": source,
+            "event_time": event_time_iso,
+            "received_at": now.isoformat(),
+        }
+    )
+
+
+def _fetch_tradingview_fallback_price() -> tuple[float, str, bool]:
+    if not _tradingview_fallback_status:
+        return 0.0, "tradingview_no_cache", False
+
+    cached_price = _tradingview_fallback_status.get("price")
+    received_at = _tradingview_fallback_status.get("received_at")
+    if not isinstance(cached_price, (int, float)) or float(cached_price) <= 0:
+        return 0.0, "tradingview_invalid_cache", False
+    if not isinstance(received_at, str):
+        return 0.0, "tradingview_missing_timestamp", False
+
+    try:
+        received_dt = datetime.fromisoformat(received_at.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return 0.0, "tradingview_bad_timestamp", False
+
+    age_sec = int((datetime.now(timezone.utc) - received_dt).total_seconds())
+    if age_sec > settings.tradingview_fallback_max_age_sec:
+        return 0.0, f"tradingview_stale_{age_sec}s", False
+
+    return float(cached_price), f"tradingview_webhook_{age_sec}s", True
+
+
+def _fallback_price_from_cache(failures: list[str]) -> tuple[float, str, bool]:
+    cached = _last_price_status.get("sampled_price")
+    if isinstance(cached, (int, float)) and float(cached) > 0:
+        reason = "_".join(failures) if failures else "unknown"
+        return float(cached), f"stale_cache_after_{reason}", False
+
+    reason = "_".join(failures) if failures else "no_provider"
+    return 0.0, f"unavailable_after_{reason}", False
 
 
 def _fetch_yahoo_price() -> tuple[float, str, bool]:
@@ -51,7 +107,7 @@ def _fetch_yahoo_price() -> tuple[float, str, bool]:
         if isinstance(value, (int, float)):
             return float(value), source, True
 
-    return 3402.45, "fallback_stub", False
+    return 0.0, "yahoo_unavailable", False
 
 
 def _as_positive_float(value: object) -> float | None:
@@ -130,9 +186,7 @@ def _fetch_first_available(chain: list[tuple[str, Callable[[], tuple[float, str,
             return price, source, True
         failures.append(source or provider_name)
 
-    if failures:
-        return 3402.45, f"fallback_stub_after_{'_'.join(failures)}", False
-    return 3402.45, "fallback_stub", False
+    return _fallback_price_from_cache(failures)
 
 
 def _fetch_current_price() -> tuple[float, str, bool]:
@@ -144,6 +198,7 @@ def _fetch_current_price() -> tuple[float, str, bool]:
                 ("twelvedata", _fetch_twelvedata_price),
                 ("polygon", _fetch_polygon_price),
                 ("yahoo", _fetch_yahoo_price),
+                ("tradingview", _fetch_tradingview_fallback_price),
             ]
         )
 
@@ -153,11 +208,15 @@ def _fetch_current_price() -> tuple[float, str, bool]:
                 ("polygon", _fetch_polygon_price),
                 ("twelvedata", _fetch_twelvedata_price),
                 ("yahoo", _fetch_yahoo_price),
+                ("tradingview", _fetch_tradingview_fallback_price),
             ]
         )
 
     if provider == "yahoo":
-        return _fetch_first_available([("yahoo", _fetch_yahoo_price)])
+        return _fetch_first_available([("yahoo", _fetch_yahoo_price), ("tradingview", _fetch_tradingview_fallback_price)])
+
+    if provider == "tradingview":
+        return _fetch_first_available([("tradingview", _fetch_tradingview_fallback_price)])
 
     # Default auto mode prioritizes API-key providers over public endpoints.
     return _fetch_first_available(
@@ -165,6 +224,7 @@ def _fetch_current_price() -> tuple[float, str, bool]:
             ("twelvedata", _fetch_twelvedata_price),
             ("polygon", _fetch_polygon_price),
             ("yahoo", _fetch_yahoo_price),
+            ("tradingview", _fetch_tradingview_fallback_price),
         ]
     )
 

@@ -1,10 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import GoldPriceCard from "../components/GoldPriceCard";
+import Header from "../components/Header";
+import MarketAnalysis from "../components/MarketAnalysis";
+import MarketBias from "../components/MarketBias";
 import PriceChart from "../components/PriceChart";
+import ProbabilityPanel from "../components/ProbabilityPanel";
+import TradingSetup from "../components/TradingSetup";
 
-import { fetchLatestAnalysis, fetchProviderStatus, generateAnalysis, setPriceOverride } from "../lib/api";
-import type { AnalysisSnapshot, ConfluenceSignal, GoldbachEntrySignal, LimitOrderPlan, PriceTerrainLevel, ProviderStatus, SessionEvent } from "../types/analysis";
+import { fetchEconomicCalendarSummary, fetchLatestAnalysis, fetchProviderStatus, generateAnalysis, providerStatusWsUrl, setPriceOverride } from "../lib/api";
+import type { AnalysisSnapshot, ConfluenceSignal, EconomicCalendarSummary, GoldbachEntrySignal, LimitOrderPlan, PriceTerrainLevel, ProviderStatus, SessionEvent } from "../types/analysis";
 
 interface TimelineEvent {
   id: string;
@@ -42,6 +48,13 @@ type ContextAction =
   | "set_account_size"
   | "copy_position_size"
   | "copy_alert_template";
+
+const STREAM_SPEED_OPTIONS = [
+  { ms: 500, label: "0.5s" },
+  { ms: 1000, label: "1s" },
+  { ms: 1500, label: "1.5s" },
+  { ms: 3000, label: "3s" },
+] as const;
 
 const SESSION_PLAYBOOKS: Record<string, ScenarioPlaybook> = {
   C1: {
@@ -172,6 +185,13 @@ function tradeFilterClass(filter: "ACTIVE" | "CAUTION" | "NO-TRADE"): string {
   return "dependency-badge weak";
 }
 
+function economicAlertClass(level: "danger" | "watch" | "normal" | "unavailable"): string {
+  if (level === "danger") return "dependency-badge weak";
+  if (level === "watch") return "dependency-badge medhi";
+  if (level === "normal") return "dependency-badge hi";
+  return "dependency-badge med";
+}
+
 function signed(value: number, digits = 2): string {
   const formatted = value.toFixed(digits);
   return value > 0 ? `+${formatted}` : formatted;
@@ -243,6 +263,9 @@ export default function HomePage() {
   const [liveTape, setLiveTape] = useState<Array<{ time: number; value: number }>>([]);
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [economicSummary, setEconomicSummary] = useState<EconomicCalendarSummary | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [streamIntervalMs, setStreamIntervalMs] = useState<number>(1000);
   const [selectedDependencyCode, setSelectedDependencyCode] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [riskPercent, setRiskPercent] = useState(0.5);
@@ -294,9 +317,25 @@ export default function HomePage() {
     });
   }
 
+  function ingestProviderPoint(provider: ProviderStatus) {
+    const ts = new Date(provider.sampled_at).getTime();
+    const value = provider.sampled_price;
+
+    if (!Number.isFinite(ts) || !Number.isFinite(value)) return;
+
+    setLiveTape((current) => {
+      const last = current[current.length - 1];
+      if (last && Math.abs(last.time - ts) < 500 && Math.abs(last.value - value) < 0.00001) {
+        return current;
+      }
+
+      return [...current, { time: ts, value }].slice(-360);
+    });
+  }
+
   async function loadLatest() {
     setError(null);
-    const [next, provider] = await Promise.all([fetchLatestAnalysis(), fetchProviderStatus()]);
+    const [next, provider] = await Promise.all([fetchLatestAnalysis(), fetchProviderStatus(true)]);
     ingestSnapshot(next);
     ingestLivePoint(next, provider);
     setProviderStatus(provider);
@@ -306,7 +345,7 @@ export default function HomePage() {
     try {
       setBusy(true);
       setError(null);
-      const [next, provider] = await Promise.all([generateAnalysis(), fetchProviderStatus()]);
+      const [next, provider] = await Promise.all([generateAnalysis(), fetchProviderStatus(true)]);
       ingestSnapshot(next);
       ingestLivePoint(next, provider);
       setProviderStatus(provider);
@@ -317,12 +356,21 @@ export default function HomePage() {
     }
   }
 
+  async function loadEconomicCalendar() {
+    try {
+      const next = await fetchEconomicCalendarSummary();
+      setEconomicSummary(next);
+    } catch {
+      // Keep the dashboard available even when macro feed is temporarily down.
+    }
+  }
+
   useEffect(() => {
     let active = true;
 
     async function boot() {
       try {
-        await loadLatest();
+        await Promise.all([loadLatest(), loadEconomicCalendar()]);
       } catch (err) {
         if (active) {
           setError(err instanceof Error ? err.message : "Cannot load dashboard data");
@@ -347,31 +395,113 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    loadEconomicCalendar().catch(() => {
+      // Silent refresh; section already shows provider note when unavailable.
+    });
+
+    const timer = setInterval(() => {
+      loadEconomicCalendar().catch(() => {
+        // Keep silent in background refresh.
+      });
+    }, 5 * 60 * 1000);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
+    let reconnectTimer: number | null = null;
+    let fallbackTimer: number | null = null;
+    let socket: WebSocket | null = null;
 
-    async function tickTape() {
-      try {
-        const provider = await fetchProviderStatus();
-        if (!active) return;
-
-        setProviderStatus(provider);
-        if (snapshot) {
-          ingestLivePoint(snapshot, provider);
-        }
-      } catch {
-        // Keep the main dashboard loop responsible for user-facing fetch errors.
+    function stopFallback() {
+      if (fallbackTimer !== null) {
+        window.clearInterval(fallbackTimer);
+        fallbackTimer = null;
       }
     }
 
-    const timer = setInterval(() => {
-      tickTape();
-    }, 15000);
+    function startFallback() {
+      if (fallbackTimer !== null) return;
+
+      const tickTapeFallback = async () => {
+        try {
+          const provider = await fetchProviderStatus(true);
+          if (!active) return;
+
+          setProviderStatus(provider);
+          ingestProviderPoint(provider);
+        } catch {
+          // Keep the main dashboard loop responsible for user-facing fetch errors.
+        }
+      };
+
+      tickTapeFallback();
+      fallbackTimer = window.setInterval(tickTapeFallback, Math.max(4000, streamIntervalMs * 4));
+    }
+
+    function connect() {
+      if (!active) return;
+
+      socket = new WebSocket(providerStatusWsUrl(streamIntervalMs));
+
+      socket.onopen = () => {
+        if (!active) return;
+        setWsConnected(true);
+        stopFallback();
+      };
+
+      socket.onmessage = (event) => {
+        if (!active) return;
+
+        try {
+          const payload = JSON.parse(event.data) as ProviderStatus;
+          if (typeof payload.sampled_price !== "number" || typeof payload.sampled_at !== "string") {
+            return;
+          }
+
+          setProviderStatus(payload);
+          ingestProviderPoint(payload);
+        } catch {
+          // Ignore malformed websocket messages.
+        }
+      };
+
+      socket.onerror = () => {
+        // onclose handles reconnect and fallback.
+      };
+
+      socket.onclose = () => {
+        if (!active) return;
+
+        setWsConnected(false);
+        startFallback();
+
+        reconnectTimer = window.setTimeout(() => {
+          connect();
+        }, 2500);
+      };
+    }
+
+    startFallback();
+    connect();
 
     return () => {
       active = false;
-      clearInterval(timer);
+      setWsConnected(false);
+      stopFallback();
+
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+
+      if (socket && socket.readyState <= WebSocket.OPEN) {
+        socket.close();
+      }
     };
-  }, [snapshot]);
+  }, [streamIntervalMs]);
 
   const generatedLabel = useMemo(() => {
     if (!snapshot) return "-";
@@ -390,8 +520,12 @@ export default function HomePage() {
     }));
   }, [liveTape, history, snapshot]);
 
-  const headerFeedClass = providerStatus?.price_live ? "feed-badge live" : "feed-badge fallback";
-  const headerFeedLabel = providerStatus?.price_live ? "LIVE FEED" : "FALLBACK";
+  const headerFeedClass = wsConnected || providerStatus?.price_live ? "feed-badge live" : "feed-badge fallback";
+  const headerFeedLabel = wsConnected ? "LIVE WS" : providerStatus?.price_live ? "LIVE FEED" : "FALLBACK";
+  const heroPrice = providerStatus?.sampled_price ?? snapshot?.current_price ?? 0;
+  const heroSource = providerStatus?.price_source ?? snapshot?.price_source ?? "unknown";
+  const heroIsLive = providerStatus?.price_live ?? snapshot?.price_live ?? false;
+  const heroPriceLabel = heroPrice > 0 ? `$${num(heroPrice)}` : "N/A";
 
   useEffect(() => {
     if (!snapshot) return;
@@ -619,50 +753,84 @@ export default function HomePage() {
 
   return (
     <main className="wrap">
-      <header className="header">
-        <div className="header-top">GOLD COMMAND AI · NEXT DASHBOARD</div>
-        <div className="header-sub">
-          {snapshot.symbol} · Updated {generatedLabel} · Rule Engine Active
-        </div>
-        <div className="header-status">
-          <span className={headerFeedClass}>{headerFeedLabel}</span>
-          {providerStatus ? <span className="header-source">{providerStatus.price_source}</span> : null}
-          <span className={`ti-score-badge ${snapshot.trading_intelligence.overall_score >= 60 ? "up" : snapshot.trading_intelligence.overall_score >= snapshot.trading_intelligence.no_trade_threshold ? "nt" : "dn"}`}>
-            TI {num(snapshot.trading_intelligence.overall_score)}
-          </span>
-          <span className={tradeFilterClass(snapshot.trading_intelligence.trade_filter)}>
-            {snapshot.trading_intelligence.trade_filter}
-          </span>
-        </div>
-      </header>
+      <Header
+        symbol={snapshot.symbol}
+        generatedLabel={generatedLabel}
+        feedClass={headerFeedClass}
+        feedLabel={headerFeedLabel}
+        providerSource={providerStatus?.price_source}
+        overallScore={snapshot.trading_intelligence.overall_score}
+        tradeFilter={snapshot.trading_intelligence.trade_filter}
+      />
 
-      <section className="hero">
-        <div className="hero-label">Current Price</div>
-        <div className="hero-price">${num(snapshot.current_price)}</div>
-        <div className="hero-note">{snapshot.executive_summary}</div>
-        <div className="hero-note">
-          Source: {snapshot.price_source} · {snapshot.price_live ? "LIVE FEED" : "FALLBACK"}
-        </div>
-      </section>
+      <GoldPriceCard
+        heroPriceLabel={heroPriceLabel}
+        executiveSummary={snapshot.executive_summary}
+        heroSource={heroSource}
+        heroIsLive={heroIsLive}
+        providerStatus={providerStatus}
+        formatNumber={num}
+      />
 
-      <section className="panel provider-panel">
-        <div className="sec-title">Provider Status</div>
-        {providerStatus ? (
-          <div className="provider-grid">
-            <div><span>Configured:</span> <strong>{providerStatus.configured_provider.toUpperCase()}</strong></div>
-            <div><span>Active Source:</span> <strong>{providerStatus.price_source}</strong></div>
-            <div><span>Mode:</span> <strong className={providerStatus.price_live ? "up" : "dn"}>{providerStatus.price_live ? "LIVE" : "FALLBACK"}</strong></div>
-            <div><span>Sampled Price:</span> <strong>{num(providerStatus.sampled_price, 5)}</strong></div>
-            <div><span>Sampled At:</span> <strong>{new Date(providerStatus.sampled_at).toLocaleString("bg-BG", { timeZone: "Europe/Sofia" })}</strong></div>
-            <div>
-              <span>Manual Override:</span>{" "}
-              <strong className={providerStatus.manual_override_active ? "up" : "nt"}>
-                {providerStatus.manual_override_active ? `ON (${providerStatus.manual_override_price})` : "OFF"}
+      <section className="panel macro-panel">
+        <div className="sec-title">Economic Calendar API</div>
+        {economicSummary ? (
+          <>
+            <div className="dependency-row">
+              <span>Alert</span>
+              <span className={economicAlertClass(economicSummary.alert_level)}>{economicSummary.alert_level.toUpperCase()}</span>
+            </div>
+            <p className="macro-alert">{economicSummary.alert_message}</p>
+            <div className="dependency-row">
+              <span>Tracked Events</span>
+              <strong>{economicSummary.tracked.join(" · ")}</strong>
+            </div>
+            <div className="dependency-row">
+              <span>Next High Impact</span>
+              <strong>
+                {economicSummary.minutes_to_next_high_impact === null
+                  ? "No high-impact in next 15m"
+                  : `${economicSummary.minutes_to_next_high_impact} min`}
               </strong>
             </div>
-          </div>
+            <div className="dependency-row">
+              <span>Tracked Events Next 24h</span>
+              <strong>{economicSummary.tracked_events_today}</strong>
+            </div>
+            <div className="dependency-row">
+              <span>High Impact Next 24h</span>
+              <strong>
+                {economicSummary.minutes_to_next_high_impact_today === null
+                  ? "0 scheduled"
+                  : `${economicSummary.high_impact_events_today} scheduled · next in ${economicSummary.minutes_to_next_high_impact_today} min`}
+              </strong>
+            </div>
+            {economicSummary.provider_note ? (
+              <p className="muted">{economicSummary.provider_note}</p>
+            ) : null}
+            <div className="macro-events">
+              {economicSummary.events.length === 0 ? (
+                <p className="muted">No upcoming tracked events in the near-term window.</p>
+              ) : (
+                economicSummary.events.map((event) => (
+                  <div key={event.id} className="macro-event-row">
+                    <div>
+                      <div className="macro-event-title">{event.category} · {event.name}</div>
+                      <div className="macro-event-sub">
+                        {event.country_code || "--"} · {new Date(event.date_utc).toLocaleString("bg-BG", { timeZone: "Europe/Sofia" })}
+                      </div>
+                    </div>
+                    <div className="macro-event-meta">
+                      <span className={event.volatility === "HIGH" ? "dn" : event.volatility === "MEDIUM" ? "nt" : "muted"}>{event.volatility || "N/A"}</span>
+                      <span>{event.minutes_to_event >= 0 ? `T-${event.minutes_to_event}m` : `T+${Math.abs(event.minutes_to_event)}m`}</span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
         ) : (
-          <p className="muted">Provider status is loading...</p>
+          <p className="muted">Loading economic calendar feed...</p>
         )}
       </section>
 
@@ -751,145 +919,27 @@ export default function HomePage() {
       </section>
 
       <section className="panel chart-panel">
-        <div className="sec-title">Live Price Tape</div>
+        <div className="chart-head">
+          <div className="sec-title">Live Price Tape</div>
+          <div className="stream-controls" role="group" aria-label="Stream speed">
+            {STREAM_SPEED_OPTIONS.map((option) => (
+              <button
+                key={option.ms}
+                type="button"
+                className={`stream-btn${streamIntervalMs === option.ms ? " active" : ""}`}
+                onClick={() => setStreamIntervalMs(option.ms)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
         <PriceChart points={chartPoints} />
       </section>
 
-      <section className="panel">
-        <div className="sec-title">Trading Intelligence</div>
-        <div className="dependency-row">
-          <span>Overall Score / Threshold</span>
-          <strong>
-            {num(snapshot.trading_intelligence.overall_score)} / {num(snapshot.trading_intelligence.no_trade_threshold)}
-          </strong>
-        </div>
-        <div className="dependency-row">
-          <span>Trade Filter</span>
-          <strong className={snapshot.trading_intelligence.trade_filter === "ACTIVE" ? "up" : snapshot.trading_intelligence.trade_filter === "CAUTION" ? "nt" : "dn"}>
-            {snapshot.trading_intelligence.trade_filter}
-          </strong>
-        </div>
-        {snapshot.trading_intelligence.no_trade_reason ? (
-          <p className="muted intel-note">{snapshot.trading_intelligence.no_trade_reason}</p>
-        ) : null}
-        <div className="grid-two">
-          <article className="panel intel-card">
-            <div className="intel-head">
-              <span>Market Structure</span>
-              <strong className="nt">{snapshot.trading_intelligence.market_structure.regime.toUpperCase()}</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Alignment</span>
-              <strong>{num(snapshot.trading_intelligence.market_structure.alignment_score)}%</strong>
-            </div>
-            <div className="dependency-row">
-              <span>CHoCH / Sweep</span>
-              <strong>
-                {snapshot.trading_intelligence.market_structure.choch_state.toUpperCase()} / {snapshot.trading_intelligence.market_structure.sweep_state.toUpperCase()}
-              </strong>
-            </div>
-            <p className="muted intel-note">{snapshot.trading_intelligence.market_structure.narrative}</p>
-          </article>
+      <TradingSetup snapshot={snapshot} formatNumber={num} />
 
-          <article className="panel intel-card">
-            <div className="intel-head">
-              <span>Liquidity</span>
-              <strong className="nt">{snapshot.trading_intelligence.liquidity.nearest_side.toUpperCase()}</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Pool Above / Below</span>
-              <strong>
-                {num(snapshot.trading_intelligence.liquidity.pool_above_points)} / {num(snapshot.trading_intelligence.liquidity.pool_below_points)} pts
-              </strong>
-            </div>
-            <div className="dependency-row">
-              <span>Premium / Discount</span>
-              <strong>
-                {snapshot.trading_intelligence.liquidity.premium_zone} / {snapshot.trading_intelligence.liquidity.discount_zone}
-              </strong>
-            </div>
-            <p className="muted intel-note">{snapshot.trading_intelligence.liquidity.narrative}</p>
-          </article>
-        </div>
-
-        <div className="grid-two">
-          <article className="panel intel-card">
-            <div className="intel-head">
-              <span>Probability Engine</span>
-              <span className={intelBandClass(snapshot.trading_intelligence.probability_engine.confidence_band)}>
-                {snapshot.trading_intelligence.probability_engine.confidence_band}
-              </span>
-            </div>
-            <div className="prob-row">
-              <span>Continuation</span>
-              <div className="bar-bg"><div className="bar bull" style={{ width: `${snapshot.trading_intelligence.probability_engine.continuation}%` }} /></div>
-              <span>{num(snapshot.trading_intelligence.probability_engine.continuation)}%</span>
-            </div>
-            <div className="prob-row">
-              <span>Reversal</span>
-              <div className="bar-bg"><div className="bar bear" style={{ width: `${snapshot.trading_intelligence.probability_engine.reversal}%` }} /></div>
-              <span>{num(snapshot.trading_intelligence.probability_engine.reversal)}%</span>
-            </div>
-            <div className="prob-row">
-              <span>Mean Rev</span>
-              <div className="bar-bg"><div className="bar range" style={{ width: `${snapshot.trading_intelligence.probability_engine.mean_reversion}%` }} /></div>
-              <span>{num(snapshot.trading_intelligence.probability_engine.mean_reversion)}%</span>
-            </div>
-            <p className="muted intel-note">{snapshot.trading_intelligence.probability_engine.narrative}</p>
-          </article>
-
-          <article className="panel intel-card">
-            <div className="intel-head">
-              <span>Setup Generator</span>
-              <strong className="up">ACTIVE</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Primary</span>
-              <strong>{snapshot.trading_intelligence.setup_generator.primary_setup}</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Secondary</span>
-              <strong>{snapshot.trading_intelligence.setup_generator.secondary_setup}</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Trigger</span>
-              <strong>{snapshot.trading_intelligence.setup_generator.trigger}</strong>
-            </div>
-            <div className="dependency-row">
-              <span>Invalidation</span>
-              <strong>{snapshot.trading_intelligence.setup_generator.invalidation}</strong>
-            </div>
-            <p className="muted intel-note">{snapshot.trading_intelligence.setup_generator.execution_note}</p>
-          </article>
-        </div>
-      </section>
-
-      <section className="kpis">
-        <article className="kpi">
-          <div className="k">Bias</div>
-          <div className="v blue">{snapshot.bias.toUpperCase()}</div>
-        </article>
-        <article className="kpi">
-          <div className="k">Verdict</div>
-          <div className={verdictClass(snapshot.verdict)}>{snapshot.verdict.toUpperCase()}</div>
-        </article>
-        <article className="kpi">
-          <div className="k">Confidence</div>
-          <div className="v amber">{num(snapshot.confidence)}%</div>
-        </article>
-        <article className="kpi">
-          <div className="k">Direction</div>
-          <div className="v">{snapshot.setup.direction.toUpperCase()}</div>
-        </article>
-        <article className="kpi">
-          <div className="k">Entry</div>
-          <div className="v">{num(snapshot.setup.entry)}</div>
-        </article>
-        <article className="kpi">
-          <div className="k">RR</div>
-          <div className="v green">1:{num(snapshot.setup.rr)}</div>
-        </article>
-      </section>
+      <MarketBias snapshot={snapshot} formatNumber={num} />
 
       <div className="toolbar">
         <button type="button" onClick={() => loadLatest().catch(() => setError("Refresh failed"))} disabled={busy}>
@@ -902,169 +952,14 @@ export default function HomePage() {
 
       {error ? <div className="error-box">{error}</div> : null}
 
-      <div className="grid-two">
-        <section className="panel">
-          <div className="sec-title">1 · Price Terrain</div>
-          <div className="terrain">
-            {snapshot.price_terrain.map((level) => (
-              <div key={`${level.zone}-${level.kind}`} className={terrainClass(level.kind)}>
-                <div className="px">{level.zone}</div>
-                <div className="ds">{level.note}</div>
-              </div>
-            ))}
-          </div>
-        </section>
+      <ProbabilityPanel snapshot={snapshot} formatNumber={num} />
 
-        <section className="panel">
-          <div className="sec-title">Probability Engine</div>
-          <div className="prob-row">
-            <span>Bull</span>
-            <div className="bar-bg"><div className="bar bull" style={{ width: `${snapshot.probabilities.bull}%` }} /></div>
-            <span>{num(snapshot.probabilities.bull)}%</span>
-          </div>
-          <div className="prob-row">
-            <span>Range</span>
-            <div className="bar-bg"><div className="bar range" style={{ width: `${snapshot.probabilities.range}%` }} /></div>
-            <span>{num(snapshot.probabilities.range)}%</span>
-          </div>
-          <div className="prob-row">
-            <span>Bear</span>
-            <div className="bar-bg"><div className="bar bear" style={{ width: `${snapshot.probabilities.bear}%` }} /></div>
-            <span>{num(snapshot.probabilities.bear)}%</span>
-          </div>
-        </section>
-      </div>
-
-      <section className="panel">
-        <div className="sec-title">2 · Sessions</div>
-        <div className="session-grid">
-          {snapshot.sessions.map((event) => (
-            <article key={`${event.time_label}-${event.title}`} className={sessionClass(event.importance)}>
-              <div className="time">{event.time_label}</div>
-              <h4>{event.title}</h4>
-              <p>{event.note}</p>
-            </article>
-          ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="sec-title">Hourly Timeline Diff</div>
-        <div className="timeline-list">
-          {timeline.map((item) => (
-            <article key={item.id} className={`timeline-item ${item.mood}`}>
-              <div className="timeline-time">{item.timeLabel}</div>
-              <div className="timeline-summary">{item.summary}</div>
-            </article>
-          ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="sec-title">3 · Confluence Matrix</div>
-        <div className="confluence-list">
-          {snapshot.confluence.map((item) => (
-            <article key={item.name} className={confluenceClass(item.status)}>
-              <div className="signal-head">
-                <span>{item.name}</span>
-                <strong>{item.status.toUpperCase()}</strong>
-              </div>
-              <p>{item.note}</p>
-            </article>
-          ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="sec-title">4 · Goldbach Entry Engine</div>
-        <div className="provider-grid goldbach-grid">
-          <div><span>PO3 Range:</span> <strong>{num(snapshot.goldbach_range.po3_range, 0)}</strong></div>
-          <div><span>Actual Range:</span> <strong>{num(snapshot.goldbach_range.actual_range)}</strong></div>
-          <div><span>Main Low/High:</span> <strong>{num(snapshot.goldbach_range.range_low)} / {num(snapshot.goldbach_range.range_high)}</strong></div>
-          <div><span>EQ:</span> <strong>{num(snapshot.goldbach_range.eq)}</strong></div>
-          <div><span>Sub Low/High:</span> <strong>{num(snapshot.goldbach_range.sub_low)} / {num(snapshot.goldbach_range.sub_high)}</strong></div>
-          <div><span>Ext Low-/High+:</span> <strong>{num(snapshot.goldbach_range.ext_low_minus)} / {num(snapshot.goldbach_range.ext_high_plus)}</strong></div>
-        </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Signal</th>
-                <th>Side</th>
-                <th>Anchor</th>
-                <th>Entry / SL</th>
-                <th>TP1 / TP2 / TP3</th>
-                <th>RR2</th>
-                <th>Quality</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.goldbach_entries.map((entry: GoldbachEntrySignal) => (
-                <tr key={`${entry.label}-${entry.anchor_level}`} onContextMenu={(event) => openEntryMenu(event, entry)}>
-                  <td>
-                    <strong>{entry.label}</strong>
-                    <div className="muted">{entry.reason}</div>
-                  </td>
-                  <td className={entry.side === "buy" ? "buy-txt" : "sell-txt"}>{entry.side.toUpperCase()}</td>
-                  <td>{entry.anchor_level}</td>
-                  <td>{num(entry.entry)} / {num(entry.stop_loss)}</td>
-                  <td>{num(entry.tp1)} / {num(entry.tp2)} / {num(entry.tp3)}</td>
-                  <td>{num(entry.rr2)}</td>
-                  <td className={entry.score >= 80 ? "up" : entry.score >= 65 ? "nt" : "dn"}>{num(entry.score)}%</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="sec-title">5 · Limit Orders</div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Order</th>
-                <th>Side</th>
-                <th>Entry</th>
-                <th>SL</th>
-                <th>Risk</th>
-                <th>TP1 / TP2 / TP3</th>
-                <th>RR1 / RR2 / RR3</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.limit_orders.map((order: LimitOrderPlan) => (
-                <tr key={order.label}>
-                  <td>{order.label}</td>
-                  <td className={order.side === "buy" ? "buy-txt" : "sell-txt"}>{order.side.toUpperCase()}</td>
-                  <td>{num(order.entry)}</td>
-                  <td>{num(order.stop_loss)}</td>
-                  <td>${num(order.risk_usd)}</td>
-                  <td>
-                    {num(order.tp1)} / {num(order.tp2)} / {num(order.tp3)}
-                  </td>
-                  <td>
-                    {num(order.rr1)} / {num(order.rr2)} / {num(order.rr3)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="sec-title">Score Breakdown</div>
-        <ul className="score-list">
-          {Object.entries(snapshot.score_breakdown).map(([key, value]) => (
-            <li key={key}>
-              <span>{key}</span>
-              <strong className={value > 0 ? "up" : value < 0 ? "dn" : "nt"}>{value > 0 ? `+${num(value)}` : num(value)}</strong>
-            </li>
-          ))}
-        </ul>
-      </section>
+      <MarketAnalysis
+        snapshot={snapshot}
+        timeline={timeline}
+        onOpenEntryMenu={openEntryMenu}
+        formatNumber={num}
+      />
 
       {contextMenu ? (
         <div

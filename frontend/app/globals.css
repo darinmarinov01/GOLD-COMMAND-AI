@@ -256,6 +256,34 @@ button:disabled {
 .chart-panel {
   overflow: hidden;
 }
+.chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.stream-controls {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.stream-btn {
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  padding: 5px 9px;
+  font-size: 11px;
+  color: var(--muted);
+  background: #151912;
+}
+.stream-btn:last-child {
+  border-right: 0;
+}
+.stream-btn.active {
+  color: var(--amber);
+  background: #2a2410;
+}
 
 .chart-container {
   width: 100%;
@@ -630,6 +658,55 @@ th {
   background: linear-gradient(180deg, #15190f, #12150f);
 }
 
+.macro-panel {
+  background: linear-gradient(180deg, #111912, #0f160f);
+}
+
+.macro-alert {
+  margin-top: 8px;
+  margin-bottom: 2px;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.macro-events {
+  margin-top: 10px;
+  display: grid;
+  gap: 7px;
+}
+
+.macro-event-row {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel2);
+  padding: 9px 10px;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+
+.macro-event-title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.macro-event-sub {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.macro-event-meta {
+  display: grid;
+  gap: 3px;
+  justify-items: end;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .dependency-panel {
   background: linear-gradient(180deg, #111810, #10160f);
 }
@@ -895,6 +972,10 @@ th {
   .kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+  .chart-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 
   .grid-two {
     grid-template-columns: 1fr;
@@ -923,6 +1004,15 @@ th {
 
   .dependency-matrix-stats {
     flex-wrap: wrap;
+  }
+
+  .macro-event-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .macro-event-meta {
+    justify-items: start;
   }
 }
 

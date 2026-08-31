@@ -190,3 +190,34 @@ export interface ProviderStatus {
   manual_override_price: number | null;
   manual_override_source: string | null;
 }
+
+export interface EconomicCalendarEvent {
+  id: string;
+  category: "CPI" | "NFP" | "FOMC" | "INTEREST RATE" | "GDP" | "RETAIL SALES";
+  name: string;
+  country_code: string;
+  date_utc: string;
+  minutes_to_event: number;
+  volatility: "NONE" | "LOW" | "MEDIUM" | "HIGH" | string;
+  actual: string | number | null;
+  consensus: string | number | null;
+  previous: string | number | null;
+  unit: string | null;
+}
+
+export interface EconomicCalendarSummary {
+  generated_at: string;
+  source: string;
+  alert_level: "danger" | "watch" | "normal" | "unavailable";
+  alert_message: string;
+  high_impact_soon: boolean;
+  minutes_to_next_high_impact: number | null;
+  high_impact_today: boolean;
+  minutes_to_next_high_impact_today: number | null;
+  tracked_events_today: number;
+  high_impact_events_today: number;
+  tracked: string[];
+  events: EconomicCalendarEvent[];
+  provider_note: string | null;
+}
+

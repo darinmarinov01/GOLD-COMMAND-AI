@@ -41,9 +41,7 @@ class AnalysisService:
         return snapshot
 
     def latest(self) -> AnalysisSnapshot:
-        if self._latest is None:
-            return self.generate()
-        return self._latest
+        return self.generate()
 
     def set_price_override(self, price: float, source: str = "manual_override") -> None:
         self._price_override = round(price, 2)

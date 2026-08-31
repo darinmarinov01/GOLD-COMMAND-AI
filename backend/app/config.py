@@ -28,6 +28,16 @@ class Settings(BaseSettings):
     polygon_ticker: str = "C:XAUUSD"
     polygon_base_url: str = "https://api.polygon.io"
 
+    # TradingView webhook fallback (optional)
+    tradingview_webhook_secret: str = ""
+    tradingview_fallback_max_age_sec: int = 900
+
+    # Economic calendar/news provider (Finnhub)
+    finnhub_api_key: str = ""
+    finnhub_base_url: str = "https://finnhub.io/api/v1"
+    economic_calendar_country_code: str = "US"
+    economic_calendar_limit: int = 120
+
     # Goldbach/IPDA range configuration
     goldbach_po3_range: float = 27.0
     goldbach_use_pips: bool = False
@@ -35,7 +45,8 @@ class Settings(BaseSettings):
     goldbach_manual_range_low: float = 0.0
     goldbach_manual_range_high: float = 0.0
 
-    model_config = SettingsConfigDict(env_file=(".env", "../.env"), env_file_encoding="utf-8")
+    # Root .env can hold generic defaults; backend/.env should override for runtime secrets.
+    model_config = SettingsConfigDict(env_file=("../.env", ".env"), env_file_encoding="utf-8")
 
 
 settings = Settings()
