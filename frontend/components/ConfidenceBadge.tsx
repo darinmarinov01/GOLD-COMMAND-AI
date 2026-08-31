@@ -15,7 +15,7 @@ let level = "low";
   }
   return (
     <div className={`confidence-badge confidence-badge--${level}`}>
-        <span>{confidenceScore.toFixed(2)}%</span>
+        <span>{confidenceScore.toFixed(2)}% ({level})</span>
     </div>
   );
 }
