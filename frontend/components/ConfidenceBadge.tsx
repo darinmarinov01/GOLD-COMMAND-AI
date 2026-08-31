@@ -10,6 +10,8 @@ let level = "low";
     level = "high";
   } else if (confidenceScore >= 60) {
     level = "medium";
+  } else {
+    level = "low";
   }
   return (
     <div className={`confidence-badge confidence-badge--${level}`}>

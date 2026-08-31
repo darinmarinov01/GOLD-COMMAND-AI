@@ -25,7 +25,7 @@ export default function MarketBias({ snapshot, formatNumber }: MarketBiasProps) 
       </article>
       <article className="kpi">
         <div className="k">Confidence</div>
-        <div className="v amber"><ConfidenceBadge confidenceScore={snapshot.confidence} /></div>
+        <div className="v"><ConfidenceBadge confidenceScore={snapshot.confidence} /></div>
       </article>
       <article className="kpi">
         <div className="k">Direction</div>
