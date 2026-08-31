@@ -1,11 +1,18 @@
 
-type MConfidenceBadgeProps = {
+type ConfidenceBadgeProps = {
   confidenceScore: number;
 };
 
-export default function ConfidenceBadge({ confidenceScore }: MConfidenceBadgeProps) {
+export default function ConfidenceBadge({ confidenceScore }: ConfidenceBadgeProps) {
+let level = "low";
+
+  if (confidenceScore >= 80) {
+    level = "high";
+  } else if (confidenceScore >= 60) {
+    level = "medium";
+  }
   return (
-    <div className="confidence-badge">
+    <div className={`confidence-badge confidence-badge--${level}`}>
         <span>{confidenceScore.toFixed(2)}%</span>
     </div>
   );
