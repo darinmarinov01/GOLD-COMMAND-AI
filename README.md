@@ -25,7 +25,8 @@ GOLD-COMMAND-AI/
 │   │   ├── api/
 │   │   │   └── routes.py
 │   │   ├── analyzers/
-│   │   │   └── rule_engine.py
+│   │   │   └── rule_engine.py   # orchestrator (generate_snapshot)
+│   │   │   └── scoring.py | goldbach.py | setup.py | sessions.py | intelligence.py | common.py
 │   │   ├── collectors/
 │   │   │   └── market_data.py
 │   │   ├── scheduler/
